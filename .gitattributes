@@ -1,0 +1,4 @@
+* text=auto
+# Windows scripts need CRLF line endings (cmd.exe misreads LF-only .cmd files)
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

@@ -1,0 +1,23 @@
+# sign-in cookies: anyone with this file can use your YouTube account
+cookies*.txt
+*.cookies
+
+# unfinished downloads
+*.part
+*.part-Frag*
+*.ytdl
+
+# downloaded media
+*.mkv
+*.mp4
+*.webm
+*.mp3
+*.m4a
+
+__pycache__/
+.venv/
+
+# build output from uv tool install
+build/
+*.egg-info/
+dist/
