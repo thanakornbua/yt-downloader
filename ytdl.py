@@ -62,17 +62,20 @@ NEEDS_LOGIN = re.compile(r"sign in|log ?in|private video|members|join this chann
 
 
 class _Silent:
-    """yt-dlp logger that prints nothing (probes report errors themselves)."""
+    """yt-dlp logger that prints nothing but keeps warnings (probes report
+    errors themselves; cookie problems arrive as warnings)."""
+    def __init__(self): self.warnings = []
     def debug(self, msg): pass
     def info(self, msg): pass
-    def warning(self, msg): pass
+    def warning(self, msg): self.warnings.append(msg)
     def error(self, msg): pass
 
 
-def probe(url: str, auth: dict, noplaylist: bool) -> tuple[dict | None, str]:
+def probe(url: str, auth: dict, noplaylist: bool,
+          log: _Silent | None = None) -> tuple[dict | None, str]:
     """Look a link up without downloading. Returns (info, "") or (None, error)."""
     opts = {**auth, "extract_flat": "in_playlist", "noplaylist": noplaylist,
-            "quiet": True, "logger": _Silent()}
+            "quiet": True, "logger": log or _Silent()}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(url, download=False), ""
@@ -82,14 +85,35 @@ def probe(url: str, auth: dict, noplaylist: bool) -> tuple[dict | None, str]:
         return None, re.split(r"\s+(?:Use --cookies|See\s+https?://)", msg)[0]
 
 
-def browser_login(url: str, noplaylist: bool) -> tuple[dict, dict | None]:
-    """Find a browser on this PC whose YouTube sign-in can open the link."""
+def why_not(name: str, err: str, warnings: list[str]) -> str | None:
+    """Explain in plain words why a browser's sign-in didn't work.
+    None means the browser isn't installed (not worth mentioning)."""
+    text = " ".join([err, *warnings])
+    if re.search(r"could not find .*(cookies|profile)|no such file|not installed", text, re.I):
+        return None
+    if re.search(r"could not copy|permission denied|database is locked|being used", text, re.I):
+        return "it is open, and it locks its cookies while open: close it completely (also from the tray) and try again"
+    if re.search(r"decrypt|DPAPI|app.bound|v20", text, re.I):
+        return "its cookies are encrypted in a way yt-dlp can't read (newer Chrome/Edge)"
+    if NEEDS_LOGIN.search(err):
+        return "not signed in to YouTube, or signed in to an account that can't see this video"
+    return err[:150] or "unknown problem"
+
+
+def browser_login(url: str, noplaylist: bool) -> tuple[dict, dict | None, list[str]]:
+    """Find a browser on this PC whose YouTube sign-in can open the link.
+    Returns (sign-in options, info, reasons the other browsers failed)."""
+    reasons = []
     for name in BROWSERS:
         auth = {"cookiesfrombrowser": (name,)}
-        info, _ = probe(url, auth, noplaylist)
+        log = _Silent()
+        info, err = probe(url, auth, noplaylist, log)
         if info:
-            return auth, info
-    return {}, None
+            return auth, info, reasons
+        reason = why_not(name, err, log.warnings)
+        if reason:
+            reasons.append(f"{name.title()}: {reason}")
+    return {}, None, reasons
 
 
 def describe(info: dict) -> str:
@@ -119,12 +143,14 @@ def expand(urls: list[str], auth: dict, noplaylist: bool,
         info, err = probe(url, auth, noplaylist)
         if not info and not auth and NEEDS_LOGIN.search(err):
             print(f"  {url} needs a YouTube sign-in; looking for one in your browsers...")
-            auth, info = browser_login(url, noplaylist)
+            auth, info, reasons = browser_login(url, noplaylist)
             if info:
                 print(f"  using your {auth['cookiesfrombrowser'][0].title()} sign-in")
             else:
-                err += ("\n  No browser sign-in worked. Sign in to YouTube in Firefox and try "
-                        "again, or use --cookies cookies.txt (see README).")
+                tried = "".join(f"\n    - {r}" for r in reasons) or "\n    - no supported browser found"
+                err += (f"\n  No browser sign-in worked:{tried}"
+                        "\n  Fix: sign in to YouTube in Firefox with the account that can see "
+                        "the video, or use --cookies cookies.txt (see README).")
         if not info:
             print(f"Could not read: {url}\n  {err}", file=sys.stderr)
             continue
