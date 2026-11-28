@@ -17,12 +17,26 @@ people's videos can break YouTube's Terms of Service.
 - **Checks every file.** After a download, ffprobe confirms that every audio and video
   track is readable and as long as YouTube says the video is. A broken file is deleted,
   retried once, and reported as `FAILED` instead of `done`.
-- **Livestreams.** It detects live links by itself and records until the stream ends,
-  you press Ctrl+C, or a time limit you set. It can also record from the start of the
-  stream, or wait for a scheduled stream to begin.
-- **Private and members-only videos.** It uses your YouTube sign-in from your browser,
-  or from a `cookies.txt` file.
-- **Menu or command line.** Double-click for a step-by-step menu, or type `ytdl <link>`.
+- **Livestreams.** It records until the stream ends, you press Ctrl+C, or a time limit
+  you set, and can also record from the start of the stream.
+- **Private, members-only and age-restricted videos.** It uses your YouTube sign-in from
+  your browser, or from a `cookies.txt` file.
+- **Menu or command line.** Double-click for a menu that asks as little as possible, or
+  type `ytdl <link>`.
+
+### Detected for you
+
+| What | How it's handled |
+|---|---|
+| Livestream | Recorded instead of downloaded; the menu asks only the live questions |
+| Scheduled stream that hasn't started | Waited for, then recorded |
+| Video that needs a sign-in (private, members-only, age-restricted) | Your browsers' YouTube sign-in is tried in turn: Firefox, Edge, Chrome, Brave, Opera, Vivaldi, Chromium. It says which one worked, and that sign-in is used for the rest of the run. This happens only when a video needs it. |
+| YouTube Music link | Saved as mp3 (`--video` for the video) |
+| Video link that is also in a playlist (`watch?v=…&list=…`) | Just that video. The menu asks and shows the playlist's size; on the command line use `--playlist` for all of it. (Plain yt-dlp would fetch the whole playlist.) |
+| A link you copied | The menu offers it: press Enter to use it |
+
+Quality (best), file type (.mkv) and folder (`Downloads\YouTube`) are preferences, so
+they have defaults that you can change.
 
 ## Install
 
@@ -56,19 +70,29 @@ tools share that folder) and your downloads.
 
 ## Easy mode: the menu
 
-Double-click **YouTube Downloader** on the desktop, or type `ytdl` in a terminal.
-It asks, one step at a time:
+Copy a YouTube link, then double-click **YouTube Downloader** on the desktop (or type
+`ytdl` in a terminal). Usually you press Enter twice and it downloads:
 
-1. the link (or several, separated by spaces),
-2. what you want: best video, video up to a chosen quality, mp3, or a livestream recording,
-3. for livestreams: how long to record, from the start or from now, and whether to wait
-   for a stream that hasn't started,
-4. whether you want .mp4 instead of .mkv,
-5. whether it's private (and which browser you're signed in with),
-6. where to save (default `Downloads\YouTube`).
+```
+  Copied link: https://www.youtube.com/watch?v=dQw4w9WgXcQ
+Link(s) - press Enter to use the copied link:
+Looking up...
+  video (0:03:33): Rick Astley - Never Gonna Give You Up
+1 video, 2 audio only (mp3)? [1]
+Change quality, file type or folder? (y/N)
+```
 
-When it finishes, it offers to open the folder and to download something else. If you
-type something that isn't a number where a number is needed, it asks again.
+It asks more only when it matters:
+- **Livestream:** for how many minutes to record (Enter = until it ends), and whether to
+  start from the beginning.
+- **Video that is also in a playlist:** just the video, or the whole playlist (it shows
+  how many videos).
+- **"Change quality, file type or folder?"** answered `y`: maximum quality, .mp4
+  instead of .mkv, and the folder.
+
+You can also paste or type several links, separated by spaces. When it finishes, it
+offers to open the folder and to download something else. If you type something that
+isn't a number where a number is needed, it asks again.
 
 ## Command line
 
@@ -84,8 +108,10 @@ Without installing, you can also run the script directly from the project folder
 | Best quality video (.mkv) | `ytdl <link>` |
 | Video as .mp4 | `ytdl --mp4 <link>` |
 | At most 720p | `ytdl -q 720 <link>` |
-| Audio only, mp3 | `ytdl -a <link>` |
+| Audio only, mp3 | `ytdl -a <link>` (automatic for music.youtube.com) |
+| Video from a YouTube Music link | `ytdl --video <music link>` |
 | Whole playlist or channel | `ytdl <playlist link>` |
+| Whole playlist from a `watch?v=…&list=…` link | `ytdl --playlist <link>` |
 | Several links | `ytdl <link1> <link2> <link3>` |
 | Choose the folder | `ytdl -o D:\Videos <link>` |
 | More videos at once | `ytdl -j 8 <playlist link>` (default 4) |
@@ -110,8 +136,10 @@ recorded while the others download in the background.
 | Record from now until it ends, or until you press Ctrl+C | `ytdl <live link>` |
 | Stop after 4 hours (240 minutes) | `ytdl -t 240 <live link>` |
 | Record from the beginning of the stream | `ytdl --from-start <live link>` |
-| Wait for a scheduled stream, then record | `ytdl --wait <live link>` |
 
+- **Scheduled streams are waited for.** Give the link before the stream starts: it
+  checks again every 15 s to 5 min and starts recording when it goes live. Ctrl+C
+  cancels the wait.
 - **Ctrl+C keeps the recording.** It stops cleanly and saves a playable file.
 - **`--from-start`** first catches up on what was already streamed (about 16× real time
   in testing), then continues live. On a 24/7 stream "the start" means the last 120
@@ -132,17 +160,22 @@ recorded while the others download in the background.
 
 A 4-hour recording therefore needs roughly 2–16 GB of free disk, depending on the stream.
 
-## Private and members-only videos
+## Private, members-only and age-restricted videos
 
-The script borrows your YouTube sign-in from your browser:
+Usually nothing to do: be signed in to YouTube in a browser on this PC. When a video
+needs a sign-in, the script tries your browsers' sign-in in turn (see "Detected for
+you") and tells you which one it used. Public videos never touch your sign-in.
+
+To choose yourself:
 
 ```powershell
 ytdl --browser firefox <link>
 ```
 
 - **Firefox works best.** Recent Chrome and Edge versions encrypt their cookies in a way
-  yt-dlp often can't read on Windows. If you use them, close the browser completely first
-  and try `--browser chrome` / `--browser edge`. If that fails, use a cookies file.
+  yt-dlp often can't read on Windows, so the automatic search may skip them. If you use
+  them, close the browser completely first and try `--browser chrome` / `--browser edge`.
+  If that fails, use a cookies file.
 - **Cookies file:** sign in to YouTube, export cookies with a "Get cookies.txt" browser
   extension, then run `ytdl --cookies cookies.txt <link>`. yt-dlp refreshes that file
   after each run.
@@ -155,7 +188,8 @@ ytdl --browser firefox <link>
 | Problem | Fix |
 |---|---|
 | Downloads suddenly fail, or `Sign in to confirm you're not a bot` | Run `ytdl update`. YouTube changes often and yt-dlp follows quickly. |
-| `Could not read: <link>` | The link is wrong, or the video is private: add `--browser firefox`. |
+| `Could not read: <link>` with "This video is unavailable" | The link is wrong, or the video was removed. |
+| "No browser sign-in worked" | Sign in to YouTube in Firefox (most reliable) and try again, or use `--cookies cookies.txt`. |
 | `FAILED` after a download | The file was incomplete twice (usually a bad connection). Run the same command again: unfinished parts resume. |
 | `WARNING: No supported JavaScript runtime could be found` | Harmless for most videos. If some formats are missing, install Deno: `winget install DenoLand.Deno`. (Everything here was tested without it.) |
 | `ytdl` is not recognised | Open a **new** terminal after installing (PATH changes don't reach terminals that were already open). |
