@@ -57,6 +57,7 @@ The installer:
 |---|---|
 | uv | Installed with winget if missing. uv runs the program and brings its own Python and yt-dlp, so you don't need to install Python. |
 | ffmpeg | Installed with winget if missing. It joins video and audio, makes mp3s, and checks finished files. |
+| JavaScript runtime | Deno is installed with winget if none of Node.js, Deno or Bun is found. YouTube requires it for signed-in (private, members-only) downloads. |
 | `ytdl` command | `uv tool install` turns this folder into `ytdl.exe` (in `%USERPROFILE%\.local\bin`). Python and yt-dlp are fetched now (about 30 s). |
 | PATH | That folder is added to your user PATH if needed, so `ytdl` works in any **new** terminal. |
 | Shortcut | A **YouTube Downloader** shortcut on your desktop opens the menu. |
@@ -191,7 +192,7 @@ ytdl --browser firefox <link>
 | `Could not read: <link>` with "This video is unavailable" | The link is wrong, or the video was removed. |
 | "No browser sign-in worked" | Sign in to YouTube in Firefox (most reliable) and try again, or use `--cookies cookies.txt`. |
 | `FAILED` after a download | The file was incomplete twice (usually a bad connection). Run the same command again: unfinished parts resume. |
-| `WARNING: No supported JavaScript runtime could be found` | Harmless for most videos. If some formats are missing, install Deno: `winget install DenoLand.Deno`. (Everything here was tested without it.) |
+| `Requested format is not available` or `No supported JavaScript runtime` (usually with a sign-in) | Signed-in downloads need a JavaScript runtime: Node.js, Deno or Bun. The installer adds Deno if none is found; otherwise `winget install DenoLand.Deno`, then open a new terminal. |
 | `ytdl` is not recognised | Open a **new** terminal after installing (PATH changes don't reach terminals that were already open). |
 | Download is slow | YouTube sometimes throttles one video. Try again later, or use `-n 16`. |
 

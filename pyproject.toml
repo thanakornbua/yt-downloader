@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Fast YouTube downloader: videos, playlists, mp3, livestream recording, private videos (wraps yt-dlp)"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["yt-dlp"]
+dependencies = ["yt-dlp[default]"]
 
 [project.scripts]
 # installs ytdl.exe, a real executable, so links with "&" reach the script intact

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["yt-dlp"]
+# dependencies = ["yt-dlp[default]"]
 # ///
 """Fast YouTube downloader (wraps yt-dlp).
 
@@ -54,6 +54,10 @@ from urllib.parse import parse_qs, urlparse
 import yt_dlp
 
 LIVE = ("is_live", "is_upcoming")
+# YouTube hides the video links of signed-in sessions behind a JavaScript
+# puzzle. yt-dlp only looks for Deno by default; also use Node or Bun when
+# installed (whichever is missing is simply skipped).
+JS_RUNTIMES = {"deno": {}, "node": {}, "bun": {}}
 # tried in this order when a video needs a sign-in and none was given
 BROWSERS = ("firefox", "edge", "chrome", "brave", "opera", "vivaldi", "chromium")
 # yt-dlp error messages that mean "this needs a signed-in account"
@@ -75,6 +79,7 @@ def probe(url: str, auth: dict, noplaylist: bool,
           log: _Silent | None = None) -> tuple[dict | None, str]:
     """Look a link up without downloading. Returns (info, "") or (None, error)."""
     opts = {**auth, "extract_flat": "in_playlist", "noplaylist": noplaylist,
+            "js_runtimes": JS_RUNTIMES,
             "quiet": True, "logger": log or _Silent()}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -247,7 +252,7 @@ def update() -> int:
     print("Fetching the newest yt-dlp...")
     before = yt_dlp.version.__version__
     r = subprocess.run([uv, "pip", "install", "--quiet", "--upgrade",
-                        "--python", sys.executable, "yt-dlp"])
+                        "--python", sys.executable, "yt-dlp[default]"])
     if r.returncode != 0:
         return r.returncode
     after = subprocess.run([sys.executable, "-c", "import yt_dlp.version as v; print(v.__version__)"],
@@ -461,6 +466,7 @@ def main(argv: list[str] | None = None, looked_up: bool = False) -> int:
         "concurrent_fragment_downloads": args.connections,
         # split YouTube streams into chunks so they download in parallel
         "extractor_args": {"youtube": {"formats": ["dashy"]}},
+        "js_runtimes": JS_RUNTIMES,
         # a stalled chunk is retried after 6s instead of the default 20s
         "socket_timeout": 6,
         "fragment_retries": 20,

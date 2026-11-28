@@ -97,6 +97,16 @@ if (-not $SkipDependencies) {
     if (-not $ff) { Install-WithWinget 'Gyan.FFmpeg' 'ffmpeg'; $ff = Find-Ffmpeg }
     if (-not $ff) { throw 'ffmpeg still not found after installing. Open a new terminal and run this again.' }
     Ok "ffmpeg: $ff"
+
+    # signed-in (private / members-only) downloads need a JavaScript runtime
+    Step 'Checking JavaScript runtime'
+    $js = Get-Command deno, node, bun -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $js) {
+        Install-WithWinget 'DenoLand.Deno' 'Deno'
+        $js = Get-Command deno -ErrorAction SilentlyContinue
+    }
+    if ($js) { Ok "JavaScript: $($js.Source)" }
+    else { Write-Warning 'No JavaScript runtime found; private videos may fail. Open a new terminal and run this again.' }
 } elseif (-not $uv) {
     throw 'uv not found (and -SkipDependencies was given).'
 }
