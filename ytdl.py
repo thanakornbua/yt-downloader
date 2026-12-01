@@ -2,15 +2,23 @@
 # requires-python = ">=3.10"
 # dependencies = ["yt-dlp[default]"]
 # ///
-"""Fast YouTube downloader (wraps yt-dlp).
+"""Fast YouTube downloader (wraps yt-dlp), which also downloads Facebook videos.
 
 Installed (see install.ps1) it is the `ytdl` command; without installing,
 run it as `uv run ytdl.py ...`.
 
 Detected automatically: livestreams (recorded), scheduled streams (waited for),
-videos that need a sign-in (your browsers' YouTube sign-in is tried),
-YouTube Music links (saved as mp3), and video links that are also in a
+videos that need a sign-in (your browser's YouTube or Facebook sign-in is
+tried), YouTube Music links (saved as mp3), and video links that are also in a
 playlist (just the video, unless --playlist).
+
+Facebook links work too: public videos, Reels, Watch links, fb.watch and share
+links. A private or friends-only video uses your browser's Facebook sign-in,
+or a cookies.txt exported from Facebook (the same options as YouTube cookies).
+
+The installer can save a cookies.txt for you. When a video needs a sign-in,
+that file is tried first, so the menu works with it too. In the menu you can
+also paste a cookies.txt path for that run, and choose to save it.
 
 Usage:
     ytdl                            menu; offers a link you have copied
@@ -23,6 +31,9 @@ Usage:
     ytdl -j 6 PLAYLIST_URL          6 videos at once (default 4)
     ytdl -n 16 URL                  connections per video (default 8)
     ytdl update                     fetch the newest yt-dlp
+    ytdl cookies                    show the saved cookies file
+    ytdl cookies cookies.txt        save or replace it (no reinstall needed)
+    ytdl cookies --clear            remove it
 
 Livestreams (detected automatically; recorded until the stream ends or Ctrl+C):
     ytdl LIVE_URL                   record from now
@@ -30,9 +41,9 @@ Livestreams (detected automatically; recorded until the stream ends or Ctrl+C):
     ytdl --from-start LIVE_URL      record from the start of the stream
                                     (24/7 streams: YouTube keeps the last 120 h)
 
-Private / members-only / age-restricted videos: automatic. To choose instead:
-    ytdl --browser firefox URL      use this browser's YouTube sign-in
-    ytdl --cookies cookies.txt URL
+Private / members-only / friends-only / age-restricted videos: automatic. To choose instead:
+    ytdl --browser firefox URL      use this browser's YouTube or Facebook sign-in
+    ytdl --cookies cookies.txt URL  use a cookies.txt exported from that site
 
 Speed: each video is split into chunks fetched over several connections,
 and playlists / multiple URLs download several videos at the same time.
@@ -54,6 +65,9 @@ from urllib.parse import parse_qs, urlparse
 import yt_dlp
 
 LIVE = ("is_live", "is_upcoming")
+# sites the menu recognises; anything else still works when given its full URL
+SITES = (("YouTube", ("youtube.com", "youtu.be")),
+         ("Facebook", ("facebook.com", "fb.watch")))
 # YouTube hides the video links of signed-in sessions behind a JavaScript
 # puzzle. yt-dlp only looks for Deno by default; also use Node or Bun when
 # installed (whichever is missing is simply skipped).
@@ -61,8 +75,185 @@ JS_RUNTIMES = {"deno": {}, "node": {}, "bun": {}}
 # tried in this order when a video needs a sign-in and none was given
 BROWSERS = ("firefox", "edge", "chrome", "brave", "opera", "vivaldi", "chromium")
 # yt-dlp error messages that mean "this needs a signed-in account"
-NEEDS_LOGIN = re.compile(r"sign in|log ?in|private video|members|join this channel|"
-                         r"confirm your age|age.restricted|cookies", re.I)
+NEEDS_LOGIN = re.compile(r"sign in|log ?in|logged[- ]?in|private video|members|"
+                         r"join this channel|confirm your age|age.restricted|cookies|"
+                         r"registered users|requires authentication", re.I)
+
+
+def site(url: str) -> str:
+    """The site a link is on, for messages: 'YouTube', 'Facebook' or the host."""
+    host = (urlparse(url).hostname or "").lower()
+    for name, domains in SITES:
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return name
+    return host or "this site"
+
+
+def saved_cookies_path() -> Path:
+    """The cookies.txt saved by install.ps1 (Windows: %LOCALAPPDATA%)."""
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base) if base else Path.home() / ".local" / "share"
+    return root / "yt-downloader" / "cookies.txt"
+
+
+def saved_cookies() -> Path | None:
+    """The saved cookies file, if one is installed and not empty."""
+    path = saved_cookies_path()
+    try:
+        return path if path.is_file() and path.stat().st_size else None
+    except OSError:
+        return None
+
+
+def _cookie_domains(path: Path) -> list[str]:
+    """The sites a Netscape cookies.txt has cookies for (never names or values)."""
+    domains = set()
+    try:
+        with path.open(encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                    continue
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                fields = line.split("\t")
+                if len(fields) >= 7:
+                    domains.add(fields[0].lstrip(".").lower())
+    except OSError:
+        pass
+    return sorted(d for d in domains if d)
+
+
+def _cookies_problem(path: Path) -> str | None:
+    """Why a file can't be saved as the cookies.txt, or None if it looks usable."""
+    if not path.exists():
+        return f"not found: {path}"
+    if not path.is_file():
+        return f"not a file: {path}"
+    try:
+        if path.stat().st_size == 0:
+            return f"file is empty: {path}"
+        with path.open(encoding="utf-8-sig", errors="replace") as f:
+            head = f.read(4096)
+    except OSError as e:
+        return f"could not read {path} ({e})"
+    if head.lstrip().startswith(("{", "[")):
+        return ('that is a JSON export; yt-dlp needs the Netscape cookies.txt '
+                'format (a "Get cookies.txt" extension exports that)')
+    if not _cookie_domains(path):
+        return "no cookie lines found; is this a Netscape cookies.txt export?"
+    return None
+
+
+def _restrict_cookies(path: Path) -> None:
+    """Best effort: make a saved cookies file readable only by this user."""
+    if os.name != "nt":
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        return
+    icacls = shutil.which("icacls")
+    user = os.environ.get("USERNAME", "")
+    domain = os.environ.get("USERDOMAIN", "")
+    account = f"{domain}\\{user}" if domain and user else user
+    if not icacls or not account:
+        return
+    try:
+        r = subprocess.run([icacls, str(path), "/inheritance:r",
+                            "/grant:r", f"{account}:(F)"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if r.returncode != 0:
+        print(f"  warning: could not restrict who can read {path}; "
+              "treat it like a password", file=sys.stderr)
+
+
+def _short_domains(domains: list[str], limit: int = 8) -> str:
+    shown = ", ".join(domains[:limit])
+    more = len(domains) - limit
+    return shown + (f" (+{more} more)" if more > 0 else "")
+
+
+def show_cookies() -> int:
+    """`ytdl cookies`: say where the saved file is and which sites it covers."""
+    path = saved_cookies_path()
+    print(f"Saved cookies file: {path}")
+    if not path.is_file():
+        print("  not set. Save one with: ytdl cookies cookies.txt")
+        return 0
+    try:
+        st = path.stat()
+    except OSError as e:
+        print(f"  could not read it: {e}", file=sys.stderr)
+        return 1
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+    print(f"  {st.st_size:,} bytes, saved {when}")
+    domains = _cookie_domains(path)
+    if domains:
+        print(f"  sites: {_short_domains(domains)}")
+    else:
+        print("  warning: no cookie lines found; replace it with a fresh export")
+    print("  used automatically when a video needs a sign-in")
+    print("  replace with: ytdl cookies cookies.txt")
+    return 0
+
+
+def save_cookies(source: Path) -> int:
+    """`ytdl cookies FILE`: validate and save a fresh cookies.txt, on the go."""
+    problem = _cookies_problem(source)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 1
+    dest = saved_cookies_path()
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if source.resolve() != dest.resolve():
+            shutil.copyfile(source, dest)
+    except (OSError, shutil.Error) as e:
+        print(f"error: could not save cookies to {dest} ({e})", file=sys.stderr)
+        return 1
+    _restrict_cookies(dest)
+    print(f"Saved cookies: {dest}")
+    domains = _cookie_domains(dest)
+    if domains:
+        print(f"  sites: {_short_domains(domains)}")
+    print("  used automatically when a video needs a sign-in")
+    return 0
+
+
+def clear_cookies() -> int:
+    """`ytdl cookies --clear`: forget the saved cookies file."""
+    path = saved_cookies_path()
+    if not path.is_file():
+        print(f"No saved cookies file: {path}")
+        return 0
+    try:
+        path.unlink()
+    except OSError as e:
+        print(f"error: could not remove {path} ({e})", file=sys.stderr)
+        return 1
+    print(f"Removed saved cookies: {path}")
+    print("Private videos will use your browser sign-in again.")
+    return 0
+
+
+def cookies_command(argv: list[str]) -> int:
+    """`ytdl cookies`: show, replace or clear the saved cookies.txt."""
+    if not argv:
+        return show_cookies()
+    if argv in (["--help"], ["-h"]):
+        print("usage: ytdl cookies                 show the saved cookies file\n"
+              "       ytdl cookies cookies.txt     save or replace it\n"
+              "       ytdl cookies --clear         remove it")
+        return 0
+    if argv in (["--clear"], ["clear"]):
+        return clear_cookies()
+    if len(argv) == 1:
+        return save_cookies(Path(argv[0]))
+    print("usage: ytdl cookies [FILE] | ytdl cookies --clear", file=sys.stderr)
+    return 2
 
 
 class _Silent:
@@ -87,10 +278,14 @@ def probe(url: str, auth: dict, noplaylist: bool,
     except Exception as e:  # DownloadError, or a browser whose cookies can't be read
         msg = re.sub(r"^ERROR:\s*(\[\w+\]\s*\S+:\s*)?", "", str(e)).strip()
         # drop yt-dlp's trailing advice ("Use --cookies-from-browser ... See https://...")
-        return None, re.split(r"\s+(?:Use --cookies|See\s+https?://)", msg)[0]
+        msg = re.split(r"\s+(?:use --cookies|see\s+https?://)", msg, flags=re.I)[0]
+        # "If it is not, then use --cookies..." leaves a dangling condition
+        msg = re.sub(r",?\s*then$", "", msg, flags=re.I)
+        msg = re.sub(r"\s*If it is not$", "", msg, flags=re.I)
+        return None, msg.rstrip(" ,;.")
 
 
-def why_not(name: str, err: str, warnings: list[str]) -> str | None:
+def why_not(name: str, err: str, warnings: list[str], label: str) -> str | None:
     """Explain in plain words why a browser's sign-in didn't work.
     None means the browser isn't installed (not worth mentioning)."""
     text = " ".join([err, *warnings])
@@ -101,13 +296,15 @@ def why_not(name: str, err: str, warnings: list[str]) -> str | None:
     if re.search(r"decrypt|DPAPI|app.bound|v20", text, re.I):
         return "its cookies are encrypted in a way yt-dlp can't read (newer Chrome/Edge)"
     if NEEDS_LOGIN.search(err):
-        return "not signed in to YouTube, or signed in to an account that can't see this video"
+        return (f"not signed in to {label}, or signed in to an account that "
+                "can't see this video")
     return err[:150] or "unknown problem"
 
 
 def browser_login(url: str, noplaylist: bool) -> tuple[dict, dict | None, list[str]]:
-    """Find a browser on this PC whose YouTube sign-in can open the link.
+    """Find a browser on this PC whose sign-in can open the link.
     Returns (sign-in options, info, reasons the other browsers failed)."""
+    label = site(url)
     reasons = []
     for name in BROWSERS:
         auth = {"cookiesfrombrowser": (name,)}
@@ -115,7 +312,7 @@ def browser_login(url: str, noplaylist: bool) -> tuple[dict, dict | None, list[s
         info, err = probe(url, auth, noplaylist, log)
         if info:
             return auth, info, reasons
-        reason = why_not(name, err, log.warnings)
+        reason = why_not(name, err, log.warnings, label)
         if reason:
             reasons.append(f"{name.title()}: {reason}")
     return {}, None, reasons
@@ -141,21 +338,43 @@ def describe(info: dict) -> str:
 def expand(urls: list[str], auth: dict, noplaylist: bool,
            show: bool = True) -> tuple[list[tuple[str, bool]], dict]:
     """Look up every link: turn playlists into their videos, mark livestreams,
-    and when a video needs a sign-in and none was given, find one in the
-    browsers on this PC. Returns ([(video url, is live)], sign-in options)."""
+    and when a video needs a sign-in and none was given, try the saved cookies
+    file and then the browsers on this PC.
+    Returns ([(video url, is live)], sign-in options)."""
     out = []
     for url in urls:
         info, err = probe(url, auth, noplaylist)
         if not info and not auth and NEEDS_LOGIN.search(err):
-            print(f"  {url} needs a YouTube sign-in; looking for one in your browsers...")
-            auth, info, reasons = browser_login(url, noplaylist)
-            if info:
-                print(f"  using your {auth['cookiesfrombrowser'][0].title()} sign-in")
-            else:
-                tried = "".join(f"\n    - {r}" for r in reasons) or "\n    - no supported browser found"
-                err += (f"\n  No browser sign-in worked:{tried}"
-                        "\n  Fix: sign in to YouTube in Firefox with the account that can see "
-                        "the video, or use --cookies cookies.txt (see README).")
+            # A cookies file saved by the installer is tried before the browsers:
+            # it is fast, and it is how the menu gets cookies (the menu takes no
+            # --cookies argument). A browser's sign-in is still the fallback.
+            label = site(url)
+            reasons = []
+            saved = saved_cookies()
+            if saved:
+                print(f"  {url} needs a {label} sign-in; trying your saved cookies file...")
+                trial = {"cookiefile": str(saved)}
+                info, saved_err = probe(url, trial, noplaylist)
+                if info:
+                    auth = trial
+                    print("  using your saved cookies file")
+                else:
+                    reasons.append(f"Cookies file: {saved_err[:150] or 'did not work'}")
+                    print("  saved cookies file did not work; looking for one in your browsers...")
+            if not info:
+                if not saved:
+                    print(f"  {url} needs a {label} sign-in; looking for one in your browsers...")
+                found, info, browser_reasons = browser_login(url, noplaylist)
+                reasons += browser_reasons
+                if info:
+                    auth = found
+                    print(f"  using your {auth['cookiesfrombrowser'][0].title()} sign-in")
+                else:
+                    tried = "".join(f"\n    - {r}" for r in reasons) or "\n    - no supported browser found"
+                    err += (f"\n  No sign-in worked:{tried}"
+                            f"\n  Fix: sign in to {label} in Firefox with the account that can see "
+                            "the video, use --cookies cookies.txt, or save one with "
+                            "ytdl cookies cookies.txt (see README).")
         if not info:
             print(f"Could not read: {url}\n  {err}", file=sys.stderr)
             continue
@@ -198,7 +417,7 @@ def _seconds(s) -> float | None:
 def check_complete(path: Path, expected: float | None) -> str | None:
     """Return a problem description, or None if the file looks complete.
 
-    Every audio/video track must be readable and (when YouTube reports the
+    Every audio/video track must be readable and (when the site reports the
     length) last as long as the video, within 3 seconds.
     """
     if not path.exists() or path.stat().st_size == 0:
@@ -229,6 +448,18 @@ def check_complete(path: Path, expected: float | None) -> str | None:
 
 
 DEFAULT_OUT = Path.home() / "Downloads" / "YouTube"
+DEFAULT_OUT_FACEBOOK = Path.home() / "Downloads" / "Facebook"
+DEFAULT_OUT_MIXED = Path.home() / "Downloads" / "Video"
+
+
+def default_out(urls: list[str]) -> Path:
+    """The folder used when -o is not given: one folder per site."""
+    sites = {site(u) for u in urls}
+    if sites == {"Facebook"}:
+        return DEFAULT_OUT_FACEBOOK
+    if sites == {"YouTube"}:
+        return DEFAULT_OUT
+    return DEFAULT_OUT_MIXED
 
 
 def find_ffmpeg() -> bool:
@@ -258,6 +489,9 @@ def update() -> int:
     after = subprocess.run([sys.executable, "-c", "import yt_dlp.version as v; print(v.__version__)"],
                            capture_output=True, text=True).stdout.strip()
     print(f"yt-dlp {before} -> {after}" if after != before else f"yt-dlp {after} is the newest.")
+    cookies = saved_cookies()
+    if cookies:
+        print(f"Saved cookies: {cookies} (replace with: ytdl cookies cookies.txt)")
     return 0
 
 
@@ -288,11 +522,26 @@ def ask_yes(question: str) -> bool:
     return ask(f"{question} (y/N)").lower() in ("y", "yes")
 
 
-YOUTUBE_LINK = re.compile(r"https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/\S+", re.I)
+def ask_cookies_file() -> str | None:
+    """Ask for a cookies.txt path; blank means use the saved file/browsers."""
+    while True:
+        answer = ask("Cookies.txt path (paste it, Enter = saved file/browsers):")
+        answer = answer.strip().strip('"').strip("'")
+        if not answer:
+            return None
+        path = Path(os.path.expandvars(os.path.expanduser(answer)))
+        problem = _cookies_problem(path)
+        if not problem:
+            return str(path.resolve())
+        print(f"  {problem}")
+
+
+VIDEO_LINK = re.compile(
+    r"https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be|facebook\.com|fb\.watch)/\S+", re.I)
 
 
 def clipboard_links() -> list[str]:
-    """YouTube links currently on the Windows clipboard, if any."""
+    """YouTube and Facebook links currently on the Windows clipboard, if any."""
     if os.name != "nt":
         return []
     try:
@@ -320,12 +569,12 @@ def clipboard_links() -> list[str]:
 
 
 def find_links(text: str) -> list[str]:
-    return [u.rstrip(".,;:!?)]}>'\"") for u in YOUTUBE_LINK.findall(text)]
+    return [u.rstrip(".,;:!?)]}>'\"") for u in VIDEO_LINK.findall(text)]
 
 
 def menu() -> int:
     """As few questions as possible: everything that can be detected is."""
-    print("\n  YouTube downloader")
+    print("\n  YouTube and Facebook downloader")
     print("  Paste a video, playlist, livestream or YouTube Music link "
           "(several: separate with spaces).\n")
     code = 0
@@ -343,14 +592,14 @@ def menu() -> int:
             return code
 
         print("\nLooking up...")
-        live = needs_login = False
+        live = needs_signin = False
         argv: list[str] = []
         for u in urls:
             info, err = probe(u, {}, noplaylist=True)
             if not info:
                 if NEEDS_LOGIN.search(err):
-                    needs_login = True
-                    print(f"  {u}: needs a YouTube sign-in (your browsers will be tried)")
+                    needs_signin = True
+                    print(f"  {u}: needs a {site(u)} sign-in (you can paste a cookies.txt)")
                 else:
                     print(f"  {u}: could not read it ({err})")
                 continue
@@ -363,6 +612,14 @@ def menu() -> int:
                     print(f"  It is also part of a {describe(whole)}")
                     if ask("  1 just this video, 2 the whole playlist?", "1") == "2":
                         argv.append("--playlist")
+        cookie_file = None
+        if needs_signin:
+            cookie_file = ask_cookies_file()
+            if cookie_file:
+                argv += ["--cookies", cookie_file]
+                print("  using that cookies file for this run")
+                if ask_yes("Save it for future runs too?"):
+                    save_cookies(Path(cookie_file))
         print()
 
         music = all(is_music(u) for u in urls)
@@ -376,7 +633,7 @@ def menu() -> int:
             if ask_yes("Record from the start of the stream instead of from now?"):
                 argv.append("--from-start")
 
-        out = str(DEFAULT_OUT)
+        out = str(default_out(urls))
         if ask_yes("Change quality, file type or folder?"):
             if kind != "2":
                 quality = ask_number("Maximum height in pixels (Enter = best):")
@@ -398,6 +655,9 @@ def menu() -> int:
                 os.startfile(out)
         else:
             print('Something failed (see above). "ytdl update" fixes most sudden failures.')
+            if cookie_file:
+                print("  If you pasted a cookies.txt, check it was exported from the "
+                      "site the video is on (and is still logged in).")
         if not ask_yes("\nDownload something else?"):
             return code
         print()
@@ -406,10 +666,13 @@ def menu() -> int:
 def main(argv: list[str] | None = None, looked_up: bool = False) -> int:
     """looked_up: the menu already showed what each link is, so don't repeat it."""
     p = argparse.ArgumentParser(
-        prog="ytdl", description="Download YouTube videos, audio or livestreams, fast.",
+        prog="ytdl", description="Download YouTube or Facebook videos, audio or "
+                                 "livestreams, fast.",
         epilog='Run "ytdl" with nothing after it for a step-by-step menu, '
-               'or "ytdl update" to fetch the newest yt-dlp.')
-    p.add_argument("urls", nargs="+", help="video, playlist, channel /streams or live URL(s)")
+               '"ytdl cookies --help" for the saved cookies file, or '
+               '"ytdl update" to fetch the newest yt-dlp.')
+    p.add_argument("urls", nargs="+",
+                   help="YouTube or Facebook video, playlist, channel /streams or live URL(s)")
     p.add_argument("-a", "--audio", action="store_true",
                    help="audio only (mp3); automatic for music.youtube.com links")
     p.add_argument("--video", action="store_true",
@@ -420,8 +683,9 @@ def main(argv: list[str] | None = None, looked_up: bool = False) -> int:
     p.add_argument("--mp4", action="store_true",
                    help="save as .mp4 instead of .mkv (slower to finish, plays everywhere)")
     p.add_argument("-q", "--quality", type=int, help="max height, e.g. 1080, 720, 480")
-    p.add_argument("-o", "--out", default=str(DEFAULT_OUT),
-                   help="output folder (default: ~/Downloads/YouTube)")
+    p.add_argument("-o", "--out", default=None,
+                   help="output folder (default: ~/Downloads/YouTube, "
+                        "~/Downloads/Facebook for Facebook links)")
     p.add_argument("-j", "--jobs", type=int, default=4, help="videos at once (default 4)")
     p.add_argument("-n", "--connections", type=int, default=8,
                    help="parallel connections per video (default 8)")
@@ -433,19 +697,21 @@ def main(argv: list[str] | None = None, looked_up: bool = False) -> int:
     # waiting for a scheduled stream is automatic now; flag kept so old commands work
     live.add_argument("--wait", action="store_true", help=argparse.SUPPRESS)
     auth = p.add_argument_group(
-        "private / members-only / age-restricted videos",
-        "Normally automatic: when a video needs a sign-in, your browsers' YouTube "
-        "sign-in is tried in turn. Use these to choose instead.")
+        "private / members-only / friends-only / age-restricted videos",
+        "Normally automatic: a cookies.txt saved by install.ps1 is tried first, "
+        "then your browser's YouTube or Facebook sign-in. Use these to choose instead.")
     auth.add_argument("--browser", metavar="NAME",
-                      help="use your YouTube sign-in from this browser: firefox, chrome, edge...")
-    auth.add_argument("--cookies", metavar="FILE", help="use a cookies.txt file")
+                      help="use your sign-in from this browser instead of the saved "
+                           "file: firefox, chrome, edge...")
+    auth.add_argument("--cookies", metavar="FILE",
+                      help="use this cookies.txt for this run instead of the saved file")
     args = p.parse_args(argv)
 
     if not args.audio and not args.video and all(is_music(u) for u in args.urls):
         print("YouTube Music link: saving audio (mp3). Add --video for the video.")
         args.audio = True
 
-    out = Path(args.out)
+    out = Path(args.out) if args.out else default_out(args.urls)
     out.mkdir(parents=True, exist_ok=True)
 
     auth_opts = {}
@@ -607,20 +873,38 @@ def main(argv: list[str] | None = None, looked_up: bool = False) -> int:
     return 1 if failed else 0
 
 
+def _fix_console_encoding() -> None:
+    """Never crash on a title the output can't encode (emoji, other scripts).
+
+    Windows uses the ANSI code page, not UTF-8, when output is redirected to a
+    file or a pipe, so printing a Facebook title with an emoji would otherwise
+    raise UnicodeEncodeError. The console itself is UTF-8 and is unaffected.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def run() -> None:
     """Entry point of the `ytdl` command."""
     argv = sys.argv[1:]
-    if not find_ffmpeg():
-        print("warning: ffmpeg not found; joining video+audio and mp3 will fail. "
-              "Run install.ps1.", file=sys.stderr)
+    _fix_console_encoding()
     try:
-        if argv == ["update"]:
+        if argv[:1] == ["cookies"]:
+            code = cookies_command(argv[1:])
+        elif argv == ["update"]:
             code = update()
-        elif not argv:
-            code = menu()
-            ask("\nPress Enter to close.")  # keeps a double-clicked window open
         else:
-            code = main(argv)
+            if not find_ffmpeg():
+                print("warning: ffmpeg not found; joining video+audio and mp3 will fail. "
+                      "Run install.ps1.", file=sys.stderr)
+            if not argv:
+                code = menu()
+                ask("\nPress Enter to close.")  # keeps a double-clicked window open
+            else:
+                code = main(argv)
     except KeyboardInterrupt:
         # Ctrl+C outside a livestream: stop everything now, background
         # downloads included (unfinished ones resume on the next run)

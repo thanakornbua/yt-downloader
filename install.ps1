@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-    Installs the YouTube downloader (the `ytdl` command) for the current Windows user.
+    Installs yt-downloader (the `ytdl` command), which downloads from YouTube and
+    Facebook, for the current Windows user.
 
 .DESCRIPTION
     1. Installs uv and ffmpeg with winget, if they are missing.
@@ -9,6 +10,9 @@
     2. Installs this folder as a uv tool, which creates ytdl.exe.
     3. Makes sure the folder holding ytdl.exe is on your user PATH.
     4. Puts a "YouTube Downloader" shortcut on your desktop (opens the menu).
+    5. Optionally saves a cookies.txt for videos that need a sign-in (private,
+       friends-only or members-only). ytdl uses that file automatically, so the
+       menu works with it too.
 
     No administrator rights needed. Run it again after changing or pulling
     new files to update the installed copy.
@@ -23,12 +27,16 @@
     powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1 -LogFile C:\Users\me\Desktop\ytdl-install.log
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File install.ps1 -CookiesFile C:\Users\me\Downloads\cookies.txt
 #>
 param(
     [switch]$NoPath,            # don't touch PATH
     [switch]$NoShortcut,        # no desktop shortcut
     [switch]$SkipDependencies,  # don't install uv/ffmpeg (they must already exist)
-    [switch]$Uninstall,         # remove ytdl and the desktop shortcut
+    [switch]$Uninstall,         # remove ytdl, the shortcut and the saved cookies
+    [string]$CookiesFile = '',  # cookies.txt to save for sign-in-only videos
+    [switch]$NoCookies,         # don't ask for a cookies file
     [string]$LogFile = ''       # where to write the log (default: %LOCALAPPDATA%\yt-downloader\install.log)
 )
 
@@ -36,6 +44,7 @@ $ErrorActionPreference = 'Stop'
 $Source = $PSScriptRoot   # the folder this script is in, however it was started
 $Package = 'yt-downloader'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'YouTube Downloader.lnk'
+$script:CookieFile = Join-Path (Join-Path $env:LOCALAPPDATA 'yt-downloader') 'cookies.txt'
 
 # ---------------------------------------------------------------------- logging
 $script:LogFile = if ($LogFile) { $LogFile } else { Join-Path (Join-Path $env:LOCALAPPDATA 'yt-downloader') 'install.log' }
@@ -68,6 +77,71 @@ trap {
 function Step([string]$Text) { Write-Log "`n==> $Text" Cyan }
 function Ok([string]$Text) { Write-Log "    $Text" Green }
 function Note([string]$Text) { Write-Log "    $Text" Yellow }
+
+function Ask-Yes([string]$Question) {
+    return ((Read-Host "$Question (y/N)") -match '^(y|yes)$')
+}
+
+function Select-CookiesFile {
+    try {
+        # A real file picker is friendlier than typing a path. PowerShell 7 and
+        # Windows PowerShell 5.1 both have WinForms; if the dialog can't run
+        # (no GUI, wrong apartment), fall back to a typed path.
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $dialog = New-Object System.Windows.Forms.OpenFileDialog
+        $dialog.Title = 'Choose the cookies.txt file'
+        $dialog.Filter = 'Cookies files (*.txt)|*.txt|All files (*.*)|*.*'
+        $dialog.CheckFileExists = $true
+        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dialog.FileName
+        }
+        return ''
+    } catch {
+        return (Read-Host '    Path to cookies.txt (Enter to skip)')
+    }
+}
+
+function Protect-CookiesFile([string]$Path) {
+    # Remove inherited access so other accounts on the PC can't read the
+    # cookies. If the filesystem can't do it, say so but keep going.
+    try {
+        $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $acl = New-Object System.Security.AccessControl.FileSecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $user, 'FullControl', 'Allow')
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+    } catch {
+        Note "could not restrict who can read $Path ($($_.Exception.Message))"
+    }
+}
+
+function Save-CookiesFile([string]$Source) {
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+        throw "Cookies file not found: $Source"
+    }
+    if ((Get-Item -LiteralPath $Source).Length -eq 0) {
+        throw "Cookies file is empty: $Source"
+    }
+    $looksLikeCookies = Get-Content -LiteralPath $Source -TotalCount 30 -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match 'Netscape|HTTP Cookie File|^\S+\t' } | Select-Object -First 1
+    if (-not $looksLikeCookies) {
+        Note "warning: $Source does not look like a cookies.txt export (continuing anyway)"
+    }
+    $dir = Split-Path -Parent $script:CookieFile
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $resolved = (Resolve-Path -LiteralPath $Source).Path
+    if ($resolved -ne $script:CookieFile) {
+        Copy-Item -LiteralPath $resolved -Destination $script:CookieFile -Force
+    }
+    Protect-CookiesFile $script:CookieFile
+    Ok "saved cookies: $($script:CookieFile)"
+    Note 'used automatically only when a video needs a sign-in'
+    Note 'treat it like a password: anyone with it can use that account'
+}
 
 Write-Log ("{0}  PowerShell {1}  {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $PSVersionTable.PSVersion, [Environment]::OSVersion.VersionString) DarkGray
 Write-Log ("user: {0}  script: {1}" -f $env:USERNAME, $Source) DarkGray
@@ -301,9 +375,16 @@ if ($Uninstall) {
     } else {
         Note 'uv not found, so the ytdl tool could not be removed'
     }
-    if (Test-Path $Shortcut) { Remove-Item -Force $Shortcut; Ok 'removed desktop shortcut' }
+    if (Test-Path -LiteralPath $Shortcut) {
+        try { Remove-Item -LiteralPath $Shortcut -Force -ErrorAction Stop; Ok 'removed desktop shortcut' }
+        catch { Note "could not remove the desktop shortcut ($($_.Exception.Message)); delete it yourself" }
+    }
+    if (Test-Path -LiteralPath $script:CookieFile) {
+        try { Remove-Item -LiteralPath $script:CookieFile -Force -ErrorAction Stop; Ok 'removed saved cookies file' }
+        catch { Note "could not remove the saved cookies file ($($_.Exception.Message)); delete it yourself: $($script:CookieFile)" }
+    }
     Note 'uv and ffmpeg were left installed (other programs may use them).'
-    Note 'Your downloads (Downloads\YouTube) were not touched.'
+    Note 'Your downloads (Downloads\YouTube and Downloads\Facebook) were not touched.'
     Write-Log "`nLog file: $($script:LogFile)" DarkGray
     exit 0
 }
@@ -311,6 +392,10 @@ if ($Uninstall) {
 # ---------------------------------------------------------------------- install
 foreach ($f in 'ytdl.py', 'pyproject.toml') {
     if (-not (Test-Path (Join-Path $Source $f))) { throw "$f is missing next to install.ps1 - run this from the project folder." }
+}
+if ($NoCookies -and $CookiesFile) { throw 'Use -CookiesFile <path> or -NoCookies, not both.' }
+if ($CookiesFile -and -not (Test-Path -LiteralPath $CookiesFile -PathType Leaf)) {
+    throw "Cookies file not found: $CookiesFile"
 }
 
 if (-not $SkipDependencies) {
@@ -330,7 +415,7 @@ if (-not $SkipDependencies) {
     }
     Ok "ffmpeg: $ff"
 
-    # signed-in (private / members-only) downloads need a JavaScript runtime
+    # signed-in YouTube (private / members-only) downloads need a JavaScript runtime
     Step 'Checking JavaScript runtime'
     $js = (Get-Command deno, node, bun -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $js) { $js = Find-Deno }   # installed, but not on this session's PATH
@@ -340,7 +425,7 @@ if (-not $SkipDependencies) {
     }
     if ($js) { Ok "JavaScript: $js" }
     else {
-        Write-Log 'WARNING: No JavaScript runtime found. Only private/members-only downloads need one.' Yellow
+        Write-Log 'WARNING: No JavaScript runtime found. Only signed-in YouTube downloads need one.' Yellow
         (Get-InstallHint 'Deno' 'DenoLand.Deno' 'https://deno.land/#installation') -split "`r?`n" |
             ForEach-Object { Write-Log "    $_" Yellow }
     }
@@ -356,6 +441,31 @@ if (-not $bin) { throw 'uv tool install succeeded but "uv tool dir --bin" return
 $exe = Join-Path $bin 'ytdl.exe'
 if (-not (Test-Path $exe)) { throw "install finished but $exe is missing." }
 Ok $exe
+
+# -------------------------------------------------------------------- cookies
+Step 'Cookies for videos that need a sign-in (optional)'
+$canPrompt = $false
+try { $canPrompt = -not [Console]::IsInputRedirected -and [Environment]::UserInteractive } catch { }
+if ($CookiesFile) {
+    Save-CookiesFile $CookiesFile
+} elseif ($NoCookies) {
+    Note 'skipped (-NoCookies)'
+} elseif (-not $canPrompt) {
+    Note 'skipped (no prompt in this non-interactive run); use -CookiesFile <path> to save one'
+} else {
+    if (Test-Path -LiteralPath $script:CookieFile) {
+        Note "a cookies file is already saved: $($script:CookieFile)"
+    }
+    Note 'export one from your browser with a "Get cookies.txt" extension first'
+    if (Ask-Yes 'Save a cookies.txt file for private YouTube/Facebook videos?') {
+        $picked = Select-CookiesFile
+        if ($picked) { Save-CookiesFile $picked } else { Note 'no cookies file saved' }
+    } elseif (Test-Path -LiteralPath $script:CookieFile) {
+        Note 'keeping the existing cookies file'
+    } else {
+        Note 'no cookies file saved'
+    }
+}
 
 if (-not $NoPath) {
     Step 'Checking PATH'
@@ -376,7 +486,7 @@ if (-not $NoShortcut) {
     $lnk = $shell.CreateShortcut($Shortcut)
     $lnk.TargetPath = $exe
     $lnk.WorkingDirectory = [Environment]::GetFolderPath('UserProfile')
-    $lnk.Description = 'Download YouTube videos, audio and livestreams'
+    $lnk.Description = 'Download YouTube and Facebook videos, audio and livestreams'
     $lnk.IconLocation = "$env:SystemRoot\System32\imageres.dll,184"
     $lnk.Save()
     Ok $Shortcut
@@ -388,4 +498,8 @@ Write-Log '    ytdl                 step-by-step menu'
 Write-Log '    ytdl "<link>"        download'
 Write-Log '    ytdl --help          all options'
 Write-Log '    ytdl update          newest yt-dlp'
+Write-Log '    ytdl --cookies <file>  use a different cookies file for one run'
+if (Test-Path -LiteralPath $script:CookieFile) {
+    Write-Log "  Saved cookies: $($script:CookieFile)  (update any time: ytdl cookies <file>)" DarkGray
+}
 Write-Log "`nLog file: $($script:LogFile)" DarkGray

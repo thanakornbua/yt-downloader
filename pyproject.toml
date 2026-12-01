@@ -1,7 +1,7 @@
 [project]
 name = "yt-downloader"
 version = "1.0.0"
-description = "Fast YouTube downloader: videos, playlists, mp3, livestream recording, private videos (wraps yt-dlp)"
+description = "Fast YouTube and Facebook downloader: videos, playlists, mp3, livestreams, private videos with cookies (wraps yt-dlp)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["yt-dlp[default]"]
