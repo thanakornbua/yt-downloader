@@ -97,10 +97,64 @@ function Install-WithWinget([string]$Id, [string]$What) {
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         throw "winget is not available, so $What can't be installed automatically. Install $What yourself, then run this again."
     }
-    Write-Host "    installing $What with winget ($Id)..."
-    winget install --id $Id --exact --silent --accept-source-agreements --accept-package-agreements | Out-Host
-    # winget's exit code is unreliable ("already installed" is non-zero); the caller re-checks
+    Write-Host "    installing $What with winget ($Id)... (this can take a minute)"
+    # cmd does the redirection on purpose: piping winget's stderr through PowerShell
+    # turns it into error records, and $ErrorActionPreference='Stop' would kill the
+    # script. winget's exit code is unreliable ("already installed" is non-zero), so
+    # keep the text and let the caller decide whether the tool actually appeared.
+    $log = Join-Path ([IO.Path]::GetTempPath()) "ytdl-winget-$PID.log"
+    Remove-Item $log -Force -ErrorAction SilentlyContinue
+    & cmd /c "winget install --id $Id --exact --silent --accept-source-agreements --accept-package-agreements > `"$log`" 2>&1"
+    $script:WingetCode = $LASTEXITCODE
+    $text = ''
+    if (Test-Path $log) {
+        $text = [string](Get-Content $log -Raw)
+        Remove-Item $log -Force -ErrorAction SilentlyContinue
+    }
+    $script:WingetLog = $text.Trim()
+    foreach ($line in (($text -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 6)) {
+        Write-Host "    $line"
+    }
     Update-SessionPath
+}
+
+# Turns the last winget attempt into something the user can act on, instead of
+# "still not found after installing" (which hides a broken winget behind a
+# misleading hint to open a new terminal).
+function Get-InstallHint([string]$What, [string]$Id, [string]$Manual) {
+    $log = [string]$script:WingetLog
+    $out = @()
+    $wingetBroke = $false
+    if ($log -match '0x8a15000f|Data required by the source is missing|Failed when searching source') {
+        $wingetBroke = $true
+        $out += "winget itself is broken - its package sources are damaged (0x8a15000f)."
+        $out += "$What cannot be installed until winget works again. Repair it:"
+        $out += '    winget source reset --force'
+        $out += '    winget source update'
+        $out += "    winget search --id $Id --exact"
+        $out += "If that still fails: update 'App Installer' from the Microsoft Store,"
+        $out += 'check that the PC date and time are correct, and check any proxy or'
+        $out += 'firewall that inspects HTTPS.'
+    } elseif ($log -match 'No packages? (were )?found|No package found') {
+        $wingetBroke = $true
+        $out += "winget could not find $What ($Id) in its sources."
+        $out += 'Refresh the sources, then run this installer again:'
+        $out += '    winget source update'
+    } elseif ($script:WingetCode -eq 0 -or -not $log) {
+        $out += "winget reported success, but $What is not visible in this session."
+        $out += 'Open a NEW terminal and run this installer again.'
+    } else {
+        $wingetBroke = $true
+        $out += "winget could not install $What ($Id) - the message above is winget's."
+        $out += 'Refreshing the sources, then running this installer again, usually helps:'
+        $out += '    winget source update'
+    }
+    if ($wingetBroke) {
+        $out += ''
+        $out += "You can also install $What by hand, then run this installer again:"
+        $out += "    $Manual"
+    }
+    return ($out -join [Environment]::NewLine)
 }
 
 $uv = Find-Uv
@@ -129,13 +183,17 @@ foreach ($f in 'ytdl.py', 'pyproject.toml') {
 if (-not $SkipDependencies) {
     Step 'Checking uv'
     if (-not $uv) { Install-WithWinget 'astral-sh.uv' 'uv'; $uv = Find-Uv }
-    if (-not $uv) { throw 'uv still not found after installing. Open a new terminal and run this again.' }
+    if (-not $uv) {
+        throw (Get-InstallHint 'uv' 'astral-sh.uv' 'powershell -ExecutionPolicy Bypass -c "irm https://astral.sh/uv/install.ps1 | iex"')
+    }
     Ok "uv: $uv"
 
     Step 'Checking ffmpeg'
     $ff = Find-Ffmpeg
     if (-not $ff) { Install-WithWinget 'Gyan.FFmpeg' 'ffmpeg'; $ff = Find-Ffmpeg }
-    if (-not $ff) { throw 'ffmpeg still not found after installing. Open a new terminal and run this again.' }
+    if (-not $ff) {
+        throw (Get-InstallHint 'ffmpeg' 'Gyan.FFmpeg' 'https://www.gyan.dev/ffmpeg/builds/ (unzip it, then add its bin folder to PATH)')
+    }
     Ok "ffmpeg: $ff"
 
     # signed-in (private / members-only) downloads need a JavaScript runtime
@@ -147,7 +205,11 @@ if (-not $SkipDependencies) {
         $js = Find-Deno   # winget's PATH change does not reach this session on its own
     }
     if ($js) { Ok "JavaScript: $js" }
-    else { Write-Warning 'No JavaScript runtime found; private videos may fail. Open a new terminal and run this again.' }
+    else {
+        Write-Warning 'No JavaScript runtime found. Only private/members-only downloads need one.'
+        (Get-InstallHint 'Deno' 'DenoLand.Deno' 'https://deno.land/#installation') -split "`r?`n" |
+            ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+    }
 } elseif (-not $uv) {
     throw 'uv not found (and -SkipDependencies was given).'
 }

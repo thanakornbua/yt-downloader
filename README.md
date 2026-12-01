@@ -194,6 +194,7 @@ ytdl --browser firefox <link>
 | `FAILED` after a download | The file was incomplete twice (usually a bad connection). Run the same command again: unfinished parts resume. |
 | `Requested format is not available` or `No supported JavaScript runtime` (usually with a sign-in) | Signed-in downloads need a JavaScript runtime: Node.js, Deno or Bun. The installer adds Deno if none is found; otherwise `winget install DenoLand.Deno`, then open a new terminal. |
 | `ytdl` is not recognised | Open a **new** terminal after installing (PATH changes don't reach terminals that were already open). |
+| The installer says `winget itself is broken` / `0x8a15000f` / `Data required by the source is missing` | winget's own package sources are damaged, so it cannot install uv or ffmpeg. Repair it, then run the installer again: `winget source reset --force`, then `winget source update`, then `winget search --id astral-sh.uv --exact` (that should list uv). If it still fails, update **App Installer** from the Microsoft Store. |
 | Download is slow | YouTube sometimes throttles one video. Try again later, or use `-n 16`. |
 
 ## Running on a server (VPS)
