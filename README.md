@@ -61,9 +61,15 @@ The installer:
 | `ytdl` command | `uv tool install` turns this folder into `ytdl.exe` (in `%USERPROFILE%\.local\bin`). Python and yt-dlp are fetched now (about 30 s). |
 | PATH | That folder is added to your user PATH if needed, so `ytdl` works in any **new** terminal. |
 | Shortcut | A **YouTube Downloader** shortcut on your desktop opens the menu. |
+| Log | Everything the installer does, including winget's and uv's own messages, is written to `%LOCALAPPDATA%\yt-downloader\install.log`. |
 
 Run the installer again after changing or pulling new files, to update the installed
-copy. Options: `-NoPath`, `-NoShortcut`, `-SkipDependencies`.
+copy. Options: `-NoPath`, `-NoShortcut`, `-SkipDependencies`, `-LogFile <path>`.
+
+If an install fails, the last lines of the log say why. To get help, send that file
+(`%LOCALAPPDATA%\yt-downloader\install.log`); it is plain text and stays on your PC.
+It does contain your user name, PATH and the tool versions, so glance at it before
+sharing.
 
 To uninstall: `powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall`. This
 removes `ytdl` and the desktop shortcut. It keeps uv, ffmpeg, the PATH entry (other uv
@@ -194,6 +200,7 @@ ytdl --browser firefox <link>
 | `FAILED` after a download | The file was incomplete twice (usually a bad connection). Run the same command again: unfinished parts resume. |
 | `Requested format is not available` or `No supported JavaScript runtime` (usually with a sign-in) | Signed-in downloads need a JavaScript runtime: Node.js, Deno or Bun. The installer adds Deno if none is found; otherwise `winget install DenoLand.Deno`, then open a new terminal. |
 | `ytdl` is not recognised | Open a **new** terminal after installing (PATH changes don't reach terminals that were already open). |
+| The installer fails, or you want help | Read the end of `%LOCALAPPDATA%\yt-downloader\install.log` - it has the exact error. Send that file when asking for help. |
 | The installer says `winget itself is broken` / `0x8a15000f` / `Data required by the source is missing` | winget's own package sources are damaged, so it cannot install uv or ffmpeg. Repair it, then run the installer again: `winget source reset --force`, then `winget source update`, then `winget search --id astral-sh.uv --exact` (that should list uv). If it still fails, update **App Installer** from the Microsoft Store. |
 | Download is slow | YouTube sometimes throttles one video. Try again later, or use `-n 16`. |
 

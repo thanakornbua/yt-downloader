@@ -13,16 +13,23 @@
     No administrator rights needed. Run it again after changing or pulling
     new files to update the installed copy.
 
+    Everything is written to a log file (by default
+    %LOCALAPPDATA%\yt-downloader\install.log), so a failed run can be
+    diagnosed from that file alone. Use -LogFile to put it elsewhere.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File install.ps1 -LogFile C:\Users\me\Desktop\ytdl-install.log
 #>
 param(
     [switch]$NoPath,            # don't touch PATH
     [switch]$NoShortcut,        # no desktop shortcut
     [switch]$SkipDependencies,  # don't install uv/ffmpeg (they must already exist)
-    [switch]$Uninstall          # remove ytdl and the desktop shortcut
+    [switch]$Uninstall,         # remove ytdl and the desktop shortcut
+    [string]$LogFile = ''       # where to write the log (default: %LOCALAPPDATA%\yt-downloader\install.log)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,9 +37,42 @@ $Source = $PSScriptRoot   # the folder this script is in, however it was started
 $Package = 'yt-downloader'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'YouTube Downloader.lnk'
 
-function Step([string]$Text) { Write-Host "`n==> $Text" -ForegroundColor Cyan }
-function Ok([string]$Text) { Write-Host "    $Text" -ForegroundColor Green }
-function Note([string]$Text) { Write-Host "    $Text" -ForegroundColor Yellow }
+# ---------------------------------------------------------------------- logging
+$script:LogFile = if ($LogFile) { $LogFile } else { Join-Path (Join-Path $env:LOCALAPPDATA 'yt-downloader') 'install.log' }
+$script:Logging = $false
+try {
+    $logDir = Split-Path -Parent $script:LogFile
+    if ($logDir -and -not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+    Set-Content -Path $script:LogFile -Value "# yt-downloader installer log" -Encoding UTF8
+    $script:Logging = $true
+} catch {
+    Write-Warning "Could not write the log file $($script:LogFile): $($_.Exception.Message)"
+}
+
+function Write-Log([string]$Text, [string]$Color = '') {
+    if ($Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
+    if ($script:Logging) {
+        try { Add-Content -Path $script:LogFile -Value $Text -Encoding UTF8 }
+        catch { $script:Logging = $false }   # never let logging break the install
+    }
+}
+
+# A failed install must leave a usable log, including the error that stopped it.
+trap {
+    Write-Log "`nINSTALLER FAILED: $($_.Exception.Message)" Red
+    if ($script:Logging) { Write-Log "Log file: $($script:LogFile)" Red }
+    else { Write-Log 'No log file could be written.' Red }
+    exit 1
+}
+
+function Step([string]$Text) { Write-Log "`n==> $Text" Cyan }
+function Ok([string]$Text) { Write-Log "    $Text" Green }
+function Note([string]$Text) { Write-Log "    $Text" Yellow }
+
+Write-Log ("{0}  PowerShell {1}  {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $PSVersionTable.PSVersion, [Environment]::OSVersion.VersionString) DarkGray
+Write-Log ("user: {0}  script: {1}" -f $env:USERNAME, $Source) DarkGray
+Write-Log ("PATH: " + (($env:Path -split ';' | Where-Object { $_ }) -join ';')) DarkGray
+if ($script:Logging) { Write-Log "Installer log: $($script:LogFile)" DarkGray }
 
 function Get-UserPath { [string][Environment]::GetEnvironmentVariable('Path', 'User') }
 function Get-MachinePath { [string][Environment]::GetEnvironmentVariable('Path', 'Machine') }
@@ -93,28 +133,31 @@ function Find-Ffmpeg {
     if ($exe) { return $exe.FullName } else { return $null }
 }
 
+# Runs a program, shows its output and puts it in the log. Native tools write to
+# stderr, which Windows PowerShell turns into error records under
+# $ErrorActionPreference='Stop', so the preference is relaxed while it runs.
+function Invoke-Captured([scriptblock]$Command) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $lines = @(& $Command 2>&1 | ForEach-Object { "$_" }) }
+    finally { $script:LastExitCode = $LASTEXITCODE; $ErrorActionPreference = $previous }
+    $kept = @($lines | Where-Object { $_ -and $_.Trim() })
+    foreach ($line in $kept) { Write-Log "    $line" }
+    $script:LastOutput = ($kept -join "`n")
+    return $script:LastExitCode
+}
+
 function Install-WithWinget([string]$Id, [string]$What) {
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         throw "winget is not available, so $What can't be installed automatically. Install $What yourself, then run this again."
     }
-    Write-Host "    installing $What with winget ($Id)... (this can take a minute)"
-    # cmd does the redirection on purpose: piping winget's stderr through PowerShell
-    # turns it into error records, and $ErrorActionPreference='Stop' would kill the
-    # script. winget's exit code is unreliable ("already installed" is non-zero), so
-    # keep the text and let the caller decide whether the tool actually appeared.
-    $log = Join-Path ([IO.Path]::GetTempPath()) "ytdl-winget-$PID.log"
-    Remove-Item $log -Force -ErrorAction SilentlyContinue
-    & cmd /c "winget install --id $Id --exact --silent --accept-source-agreements --accept-package-agreements > `"$log`" 2>&1"
-    $script:WingetCode = $LASTEXITCODE
-    $text = ''
-    if (Test-Path $log) {
-        $text = [string](Get-Content $log -Raw)
-        Remove-Item $log -Force -ErrorAction SilentlyContinue
+    Write-Log "    installing $What with winget ($Id)... (this can take a minute)"
+    # winget's exit code is unreliable ("already installed" is non-zero), so the
+    # caller decides by checking whether the tool actually appeared.
+    $script:WingetCode = Invoke-Captured {
+        winget install --id $Id --exact --silent --accept-source-agreements --accept-package-agreements
     }
-    $script:WingetLog = $text.Trim()
-    foreach ($line in (($text -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 6)) {
-        Write-Host "    $line"
-    }
+    $script:WingetLog = $script:LastOutput
     Update-SessionPath
 }
 
@@ -163,15 +206,15 @@ $uv = Find-Uv
 if ($Uninstall) {
     Step 'Removing ytdl'
     if ($uv) {
-        # (no 2>&1: Windows PowerShell turns uv's stderr progress lines into errors)
-        & $uv tool uninstall $Package
-        if ($LASTEXITCODE -eq 0) { Ok 'removed ytdl' } else { Note 'ytdl was not installed as a uv tool' }
+        $code = Invoke-Captured { & $uv tool uninstall $Package }
+        if ($code -eq 0) { Ok 'removed ytdl' } else { Note 'ytdl was not installed as a uv tool' }
     } else {
         Note 'uv not found, so the ytdl tool could not be removed'
     }
     if (Test-Path $Shortcut) { Remove-Item -Force $Shortcut; Ok 'removed desktop shortcut' }
     Note 'uv and ffmpeg were left installed (other programs may use them).'
     Note 'Your downloads (Downloads\YouTube) were not touched.'
+    Write-Log "`nLog file: $($script:LogFile)" DarkGray
     exit 0
 }
 
@@ -206,17 +249,17 @@ if (-not $SkipDependencies) {
     }
     if ($js) { Ok "JavaScript: $js" }
     else {
-        Write-Warning 'No JavaScript runtime found. Only private/members-only downloads need one.'
+        Write-Log 'WARNING: No JavaScript runtime found. Only private/members-only downloads need one.' Yellow
         (Get-InstallHint 'Deno' 'DenoLand.Deno' 'https://deno.land/#installation') -split "`r?`n" |
-            ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+            ForEach-Object { Write-Log "    $_" Yellow }
     }
 } elseif (-not $uv) {
     throw 'uv not found (and -SkipDependencies was given).'
 }
 
 Step 'Installing ytdl (fetches Python and yt-dlp the first time, ~30 s)'
-& $uv tool install --force --reinstall --quiet $Source
-if ($LASTEXITCODE -ne 0) { throw "uv tool install failed (exit $LASTEXITCODE)." }
+$code = Invoke-Captured { & $uv tool install --force --reinstall --quiet $Source }
+if ($code -ne 0) { throw "uv tool install failed (exit $code) - the messages above (and in the log) say why." }
 $bin = (& $uv tool dir --bin | Out-String).Trim()
 if (-not $bin) { throw 'uv tool install succeeded but "uv tool dir --bin" returned nothing.' }
 $exe = Join-Path $bin 'ytdl.exe'
@@ -248,9 +291,10 @@ if (-not $NoShortcut) {
     Ok $Shortcut
 }
 
-Write-Host "`nDone." -ForegroundColor Green
-Write-Host '  Double-click "YouTube Downloader" on the desktop, or in a new terminal:'
-Write-Host '    ytdl                 step-by-step menu'
-Write-Host '    ytdl "<link>"        download'
-Write-Host '    ytdl --help          all options'
-Write-Host '    ytdl update          newest yt-dlp'
+Write-Log "`nDone." Green
+Write-Log '  Double-click "YouTube Downloader" on the desktop, or in a new terminal:'
+Write-Log '    ytdl                 step-by-step menu'
+Write-Log '    ytdl "<link>"        download'
+Write-Log '    ytdl --help          all options'
+Write-Log '    ytdl update          newest yt-dlp'
+Write-Log "`nLog file: $($script:LogFile)" DarkGray
