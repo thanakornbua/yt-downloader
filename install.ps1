@@ -105,9 +105,14 @@ function Find-WingetExe([string]$Name) {
     if ($exe) { return $exe.FullName } else { return $null }
 }
 function Update-SessionPath {
-    # pick up what winget just installed, without making the user reopen the terminal
-    $parts = @((Get-MachinePath) -split ';' | Where-Object { $_ }) +
-             @((Get-UserPath) -split ';' | Where-Object { $_ })
+    # Tools installed after this terminal opened are on the registry PATH but not
+    # in $env:Path. Merge rather than replace, so a PATH the user set for this
+    # window is never thrown away.
+    $parts = @($env:Path -split ';' | Where-Object { $_ })
+    foreach ($entry in @((Get-MachinePath) -split ';') + @((Get-UserPath) -split ';')) {
+        if (-not $entry) { continue }
+        if ($parts -notcontains $entry) { $parts += $entry }
+    }
     $env:Path = $parts -join ';'
 }
 
@@ -118,8 +123,26 @@ function Find-Exe([string]$Name, [string[]]$Extra) {
     return $null
 }
 function Find-Uv {
-    $found = Find-Exe 'uv' @("$HOME\.local\bin\uv.exe")
-    if ($found) { return $found } else { return (Find-WingetExe 'uv.exe') }
+    $script:UvSearched = @()
+    $cmd = Get-Command uv -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }            # on this window's PATH
+    $script:UvSearched += 'PATH'
+    # other ways people end up with uv: the astral installer, cargo, scoop, choco, pip
+    foreach ($p in "$HOME\.local\bin\uv.exe", "$HOME\.cargo\bin\uv.exe",
+                     "$HOME\scoop\shims\uv.exe", "$env:ProgramData\chocolatey\bin\uv.exe") {
+        if (-not $p) { continue }
+        $script:UvSearched += $p
+        if (Test-Path $p) { return $p }
+    }
+    foreach ($root in "$env:APPDATA\Python", "$env:LOCALAPPDATA\Programs\Python") {
+        if (-not (Test-Path $root)) { continue }
+        $script:UvSearched += (Join-Path $root '*\Scripts\uv.exe')
+        $exe = Get-ChildItem $root -Recurse -Depth 3 -Filter uv.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($exe) { return $exe.FullName }
+    }
+    $script:UvSearched += 'the winget package folder'
+    return (Find-WingetExe 'uv.exe')
 }
 function Find-Deno {
     $found = Find-Exe 'deno' @("$HOME\.deno\bin\deno.exe", "$env:LOCALAPPDATA\Deno\bin\deno.exe")
@@ -133,30 +156,93 @@ function Find-Ffmpeg {
     if ($exe) { return $exe.FullName } else { return $null }
 }
 
-# Runs a program, shows its output and puts it in the log. Native tools write to
-# stderr, which Windows PowerShell turns into error records under
+# Runs a program, shows its output as it arrives and puts it in the log. Native
+# tools write to stderr, which Windows PowerShell turns into error records under
 # $ErrorActionPreference='Stop', so the preference is relaxed while it runs.
 function Invoke-Captured([scriptblock]$Command) {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { $lines = @(& $Command 2>&1 | ForEach-Object { "$_" }) }
-    finally { $script:LastExitCode = $LASTEXITCODE; $ErrorActionPreference = $previous }
-    $kept = @($lines | Where-Object { $_ -and $_.Trim() })
-    foreach ($line in $kept) { Write-Log "    $line" }
-    $script:LastOutput = ($kept -join "`n")
+    try {
+        $lines = @(& $Command 2>&1 | ForEach-Object {
+            $line = "$_"
+            if ($line.Trim()) { Write-Log "    $line" }
+            $line
+        })
+    } finally { $script:LastExitCode = $LASTEXITCODE; $ErrorActionPreference = $previous }
+    $script:LastOutput = (@($lines | Where-Object { $_ -and $_.Trim() }) -join "`n")
     return $script:LastExitCode
+}
+
+# Like Invoke-Captured, but for programs that can take minutes and print nothing
+# for long stretches (winget). It runs through cmd so the output lands in a file
+# that can be polled, which means the lines still appear as they arrive, a
+# reminder is printed every so often, and a run that goes silent for too long is
+# stopped instead of leaving the user staring at a frozen window.
+function Invoke-WithProgress([string]$FilePath, [string[]]$Arguments, [string]$What = 'this step', [int]$StallSeconds = 600) {
+    $outFile = Join-Path ([IO.Path]::GetTempPath()) "ytdl-$PID-out.txt"
+    Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $env:ComSpec
+    $startInfo.Arguments = '/c ""{0}" {1} > "{2}" 2>&1"' -f $FilePath, ($Arguments -join ' '), $outFile
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    try { $process = [System.Diagnostics.Process]::Start($startInfo) }
+    catch { return (Invoke-Captured { & $FilePath @Arguments }) }   # do not fail because of this nicer path
+
+    $started = Get-Date
+    $lastBeat = $started
+    $lastOutput = $started
+    $shown = 0
+    while (-not $process.HasExited) {
+        Start-Sleep -Milliseconds 500
+        if (Test-Path $outFile) {
+            try { $lines = @(Get-Content $outFile -ErrorAction SilentlyContinue) } catch { $lines = @() }
+            for ($i = $shown; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -and $lines[$i].Trim()) { Write-Log "    $($lines[$i])" }
+            }
+            if ($lines.Count -gt $shown) { $shown = $lines.Count; $lastOutput = Get-Date }
+        }
+        $now = Get-Date
+        if (($now - $lastOutput).TotalSeconds -ge $StallSeconds) {
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            # cmd owns the real program, so take the whole tree down (/T), then the
+            # wrapper itself in case taskkill is not allowed to
+            try { & taskkill.exe /T /F /PID $process.Id 2>&1 | Out-Null } catch { }
+            finally { $ErrorActionPreference = $previous }
+            try { if (-not $process.HasExited) { $process.Kill() } } catch { }
+            Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+            throw ("$What said nothing for $([int]($StallSeconds / 60)) minutes, so it was stopped (it looked stuck). If this was winget, run 'winget source reset --force' and try again; the log has what it did print.")
+        }
+        if (($now - $lastBeat).TotalSeconds -ge 15) {
+            Write-Log ("    ... {0} is still running ({1:N0} s)" -f $What, ($now - $started).TotalSeconds) DarkGray
+            $lastBeat = $now
+        }
+    }
+    $process.WaitForExit()
+    $text = ''
+    if (Test-Path $outFile) {
+        try { $text = [string](Get-Content $outFile -Raw) } catch { }
+        $lines = @($text -split "`r?`n")
+        for ($i = $shown; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -and $lines[$i].Trim()) { Write-Log "    $($lines[$i])" }
+        }
+        Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+    }
+    $script:LastOutput = ([string]$text).Trim()
+    $script:LastExitCode = $process.ExitCode
+    return $process.ExitCode
 }
 
 function Install-WithWinget([string]$Id, [string]$What) {
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         throw "winget is not available, so $What can't be installed automatically. Install $What yourself, then run this again."
     }
-    Write-Log "    installing $What with winget ($Id)... (this can take a minute)"
+    Write-Log "    installing $What with winget ($Id)... (this can take a few minutes; press Ctrl+C to stop)"
     # winget's exit code is unreliable ("already installed" is non-zero), so the
     # caller decides by checking whether the tool actually appeared.
-    $script:WingetCode = Invoke-Captured {
-        winget install --id $Id --exact --silent --accept-source-agreements --accept-package-agreements
-    }
+    $script:WingetCode = Invoke-WithProgress -FilePath (Get-Command winget).Source -What "winget install $What" `
+        -Arguments @('install', '--id', $Id, '--exact', '--silent', '--accept-source-agreements', '--accept-package-agreements')
     $script:WingetLog = $script:LastOutput
     Update-SessionPath
 }
@@ -183,7 +269,7 @@ function Get-InstallHint([string]$What, [string]$Id, [string]$Manual) {
         $out += "winget could not find $What ($Id) in its sources."
         $out += 'Refresh the sources, then run this installer again:'
         $out += '    winget source update'
-    } elseif ($script:WingetCode -eq 0 -or -not $log) {
+    } elseif ($script:WingetCode -eq 0 -or -not $log -or $log -match 'already installed|Successfully installed|No applicable update') {
         $out += "winget reported success, but $What is not visible in this session."
         $out += 'Open a NEW terminal and run this installer again.'
     } else {
@@ -200,6 +286,10 @@ function Get-InstallHint([string]$What, [string]$Id, [string]$Manual) {
     return ($out -join [Environment]::NewLine)
 }
 
+$script:LastOutput = ''
+# A uv installed after this window opened is on the registry PATH, not in this
+# process's PATH, so refresh before deciding that it is missing.
+Update-SessionPath
 $uv = Find-Uv
 
 # --------------------------------------------------------------------- uninstall
@@ -227,6 +317,7 @@ if (-not $SkipDependencies) {
     Step 'Checking uv'
     if (-not $uv) { Install-WithWinget 'astral-sh.uv' 'uv'; $uv = Find-Uv }
     if (-not $uv) {
+        Write-Log ("    uv was looked for in: " + ($script:UvSearched -join '; ')) DarkGray
         throw (Get-InstallHint 'uv' 'astral-sh.uv' 'powershell -ExecutionPolicy Bypass -c "irm https://astral.sh/uv/install.ps1 | iex"')
     }
     Ok "uv: $uv"
