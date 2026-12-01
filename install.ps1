@@ -26,7 +26,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Source = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Source = $PSScriptRoot   # the folder this script is in, however it was started
 $Package = 'yt-downloader'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'YouTube Downloader.lnk'
 
@@ -35,8 +35,40 @@ function Ok([string]$Text) { Write-Host "    $Text" -ForegroundColor Green }
 function Note([string]$Text) { Write-Host "    $Text" -ForegroundColor Yellow }
 
 function Get-UserPath { [string][Environment]::GetEnvironmentVariable('Path', 'User') }
-function Test-OnPath([string]$Dir) {
-    [bool]((Get-UserPath) -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ieq $Dir.TrimEnd('\') })
+function Get-MachinePath { [string][Environment]::GetEnvironmentVariable('Path', 'Machine') }
+function Test-OnPath([string]$Dir, [string]$PathList = (Get-UserPath)) {
+    [bool](@(($PathList -split ';') | Where-Object { $_ -and $_.TrimEnd('\') -ieq $Dir.TrimEnd('\') }).Count)
+}
+function Set-UserPath([string]$Value) {
+    # [Environment]::SetEnvironmentVariable would rewrite the user Path as REG_SZ,
+    # so any %VARS% in it would stop expanding. Keep the kind the value already has.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    try {
+        $kind = [Microsoft.Win32.RegistryValueKind]::String
+        if ($key.GetValueNames() -contains 'Path' -and
+            $key.GetValueKind('Path') -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $key.SetValue('Path', $Value, $kind)
+    } finally { $key.Close() }
+}
+
+# winget edits PATH, but that only reaches NEW processes. It also installs
+# portable tools under Packages\<id>\... (not always as a Links shim), so look
+# in both places when a command is missing from the current session.
+function Find-WingetExe([string]$Name) {
+    $links = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links'
+    if (Test-Path (Join-Path $links $Name)) { return (Join-Path $links $Name) }
+    $pkg = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    $exe = Get-ChildItem $pkg -Recurse -Depth 3 -Filter $Name -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($exe) { return $exe.FullName } else { return $null }
+}
+function Update-SessionPath {
+    # pick up what winget just installed, without making the user reopen the terminal
+    $parts = @((Get-MachinePath) -split ';' | Where-Object { $_ }) +
+             @((Get-UserPath) -split ';' | Where-Object { $_ })
+    $env:Path = $parts -join ';'
 }
 
 function Find-Exe([string]$Name, [string[]]$Extra) {
@@ -45,7 +77,14 @@ function Find-Exe([string]$Name, [string[]]$Extra) {
     foreach ($p in $Extra) { if ($p -and (Test-Path $p)) { return $p } }
     return $null
 }
-function Find-Uv { Find-Exe 'uv' @("$HOME\.local\bin\uv.exe", "$env:LOCALAPPDATA\Microsoft\WinGet\Links\uv.exe") }
+function Find-Uv {
+    $found = Find-Exe 'uv' @("$HOME\.local\bin\uv.exe")
+    if ($found) { return $found } else { return (Find-WingetExe 'uv.exe') }
+}
+function Find-Deno {
+    $found = Find-Exe 'deno' @("$HOME\.deno\bin\deno.exe", "$env:LOCALAPPDATA\Deno\bin\deno.exe")
+    if ($found) { return $found } else { return (Find-WingetExe 'deno.exe') }
+}
 function Find-Ffmpeg {
     $found = Find-Exe 'ffmpeg' @("$env:LOCALAPPDATA\Microsoft\WinGet\Links\ffmpeg.exe")
     if ($found) { return $found }
@@ -61,6 +100,7 @@ function Install-WithWinget([string]$Id, [string]$What) {
     Write-Host "    installing $What with winget ($Id)..."
     winget install --id $Id --exact --silent --accept-source-agreements --accept-package-agreements | Out-Host
     # winget's exit code is unreliable ("already installed" is non-zero); the caller re-checks
+    Update-SessionPath
 }
 
 $uv = Find-Uv
@@ -100,12 +140,13 @@ if (-not $SkipDependencies) {
 
     # signed-in (private / members-only) downloads need a JavaScript runtime
     Step 'Checking JavaScript runtime'
-    $js = Get-Command deno, node, bun -ErrorAction SilentlyContinue | Select-Object -First 1
+    $js = (Get-Command deno, node, bun -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $js) { $js = Find-Deno }   # installed, but not on this session's PATH
     if (-not $js) {
         Install-WithWinget 'DenoLand.Deno' 'Deno'
-        $js = Get-Command deno -ErrorAction SilentlyContinue
+        $js = Find-Deno   # winget's PATH change does not reach this session on its own
     }
-    if ($js) { Ok "JavaScript: $($js.Source)" }
+    if ($js) { Ok "JavaScript: $js" }
     else { Write-Warning 'No JavaScript runtime found; private videos may fail. Open a new terminal and run this again.' }
 } elseif (-not $uv) {
     throw 'uv not found (and -SkipDependencies was given).'
@@ -114,18 +155,21 @@ if (-not $SkipDependencies) {
 Step 'Installing ytdl (fetches Python and yt-dlp the first time, ~30 s)'
 & $uv tool install --force --reinstall --quiet $Source
 if ($LASTEXITCODE -ne 0) { throw "uv tool install failed (exit $LASTEXITCODE)." }
-$bin = (& $uv tool dir --bin).Trim()
+$bin = (& $uv tool dir --bin | Out-String).Trim()
+if (-not $bin) { throw 'uv tool install succeeded but "uv tool dir --bin" returned nothing.' }
 $exe = Join-Path $bin 'ytdl.exe'
 if (-not (Test-Path $exe)) { throw "install finished but $exe is missing." }
 Ok $exe
 
 if (-not $NoPath) {
     Step 'Checking PATH'
-    if (Test-OnPath $bin) {
+    if (Test-OnPath $bin (Get-MachinePath)) {
+        Ok "$bin is already on the system PATH"
+    } elseif (Test-OnPath $bin) {
         Ok "$bin is already on PATH"
     } else {
         $parts = @((Get-UserPath) -split ';' | Where-Object { $_ }) + $bin
-        [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+        Set-UserPath ($parts -join ';')
         Ok "added $bin - open a NEW terminal before typing ytdl"
     }
 }
